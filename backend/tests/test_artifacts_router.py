@@ -125,9 +125,15 @@ def test_get_artifact_reads_shared_viewed_image_blob_when_local_path_is_missing(
 
     with TestClient(app) as client:
         ranged = client.get(url, headers={"Range": "bytes=1-3", "If-Range": f'"{digest}"'})
+        head = client.head(url, headers={"Range": "bytes=1-3", "If-Range": f'"{digest}"'})
     assert ranged.status_code == 206
     assert ranged.content == image_bytes[1:4]
     assert ranged.headers["Content-Range"] == f"bytes 1-3/{len(image_bytes)}"
+    assert head.status_code == 200
+    assert head.headers["Content-Length"] == str(len(image_bytes))
+    assert head.headers["ETag"] == f'"{digest}"'
+    assert "Content-Range" not in head.headers
+    assert head.content == b""
 
 
 def test_get_artifact_rejects_checkpoint_image_blob_metadata_mismatch(tmp_path, monkeypatch) -> None:
@@ -937,6 +943,29 @@ def test_get_artifact_text_preview_supports_bounded_range_requests(tmp_path, mon
     assert invalid.headers["content-range"] == f"bytes */{len(payload)}"
 
 
+@pytest.mark.parametrize("byte_range", [None, "bytes=0-3", "bytes=999-"], ids=["no-range", "valid-range", "out-of-bounds"])
+def test_head_artifact_returns_full_file_metadata(tmp_path, monkeypatch, byte_range) -> None:
+    payload = b"hello artifact world"
+    artifact_path = tmp_path / "note.txt"
+    artifact_path.write_bytes(payload)
+    monkeypatch.setattr(artifacts_router, "resolve_thread_virtual_path", lambda _thread_id, _path, user_id=None: artifact_path)
+
+    app = make_authed_test_app()
+    app.include_router(artifacts_router.router)
+    url = "/api/threads/thread-1/artifacts/mnt/user-data/outputs/note.txt"
+    with TestClient(app) as client:
+        full = client.get(url)
+        headers = {"Range": byte_range, "If-Range": full.headers["ETag"]} if byte_range else {}
+        head = client.head(url, headers=headers)
+
+    assert head.status_code == 200
+    assert head.headers["Content-Length"] == str(len(payload))
+    assert head.headers["Content-Disposition"] == full.headers["Content-Disposition"]
+    assert head.headers["ETag"] == full.headers["ETag"]
+    assert "Content-Range" not in head.headers
+    assert head.content == b""
+
+
 def test_get_artifact_inline_text_returns_sha256_etag(tmp_path, monkeypatch) -> None:
     payload = b"hello artifact world"
     artifact_path = tmp_path / "note.txt"
@@ -1248,6 +1277,27 @@ def test_get_skill_archive_preview_supports_bounded_range_requests(tmp_path, mon
     assert preview.headers["content-range"] == f"bytes 0-1048575/{len(payload)}"
     assert invalid.status_code == 416
     assert invalid.headers["content-range"] == f"bytes */{len(payload)}"
+
+
+@pytest.mark.parametrize("download", [False, True], ids=["inline", "attachment"])
+def test_head_skill_archive_member_returns_full_metadata(tmp_path, monkeypatch, download) -> None:
+    payload = b"# Example skill\n"
+    skill_path = tmp_path / "sample.skill"
+    with zipfile.ZipFile(skill_path, "w") as zip_ref:
+        zip_ref.writestr("SKILL.md", payload)
+    monkeypatch.setattr(artifacts_router, "resolve_thread_virtual_path", lambda _thread_id, _path, user_id=None: skill_path)
+
+    app = make_authed_test_app()
+    app.include_router(artifacts_router.router)
+    url = "/api/threads/thread-1/artifacts/mnt/user-data/outputs/sample.skill/SKILL.md"
+    with TestClient(app) as client:
+        head = client.head(url, params={"download": str(download).lower()}, headers={"Range": "bytes=0-3"})
+
+    assert head.status_code == 200
+    assert head.headers["Content-Length"] == str(len(payload))
+    assert head.headers.get("Content-Disposition", "").startswith("attachment;") == download
+    assert "Content-Range" not in head.headers
+    assert head.content == b""
 
 
 def test_get_skill_archive_inline_returns_sha256_etag(tmp_path, monkeypatch) -> None:
